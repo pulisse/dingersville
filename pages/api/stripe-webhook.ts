@@ -1,6 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 import Stripe from 'stripe'
 import { byId } from '@/lib/products'
+import {
+  assertManualPrintifyApprovalMode,
+  createPrintifyOrder,
+  fulfillCheckoutSession,
+  sendOrderConfirmationEmail,
+} from '@/lib/printify-orders'
 
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY
 if (!stripeSecretKey) {
@@ -17,9 +23,16 @@ export const config = {
   },
 }
 
-// In-memory dedup across invocations within the same warm function instance.
-// Prevents double-fulfillment on retries that arrive while the instance is alive.
-let lastProcessedSessionId: string | null = null
+async function getRawBody(req: NextApiRequest): Promise<Buffer> {
+  if (Buffer.isBuffer(req.body)) return req.body
+  if (typeof req.body === 'string') return Buffer.from(req.body)
+
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
+}
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'POST') {
@@ -28,99 +41,55 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET
   if (!webhookSecret) {
-    console.warn('STRIPE_WEBHOOK_SECRET not set — skipping webhook handler')
-    return res.status(200).json({ received: true })
+    console.error('STRIPE_WEBHOOK_SECRET is missing')
+    return res.status(500).json({ error: 'Webhook is not configured' })
   }
 
-  const signature = req.headers['stripe-signature'] as string
-  if (!signature) {
+  const signature = req.headers['stripe-signature']
+  if (typeof signature !== 'string') {
     return res.status(400).json({ error: 'missing stripe-signature header' })
   }
 
-  // Read raw body as a string buffer so constructEvent can verify the signature
-  const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body)
   let event: Stripe.Event
   try {
+    const rawBody = await getRawBody(req)
     event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret)
   } catch (err) {
-    console.error('Webhook signature verification failed:', err instanceof Error ? err.message : String(err))
+    console.error('Webhook signature verification failed:', err instanceof Error ? err.message : 'unknown error')
     return res.status(400).json({ error: 'Webhook signature verification failed' })
   }
 
-  // Idempotency: skip already-processed sessions (in-memory, per warm instance)
-  if (event.type === 'checkout.session.completed') {
+  if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
     const session = event.data.object as Stripe.Checkout.Session
-    const sessionId = session.id
-    if (sessionId === lastProcessedSessionId) {
-      console.log('Duplicate session, skipping:', sessionId)
-      return res.status(200).json({ received: true })
+    if (session.payment_status !== 'paid') {
+      return res.status(200).json({ received: true, ignored: 'payment not complete' })
     }
-    lastProcessedSessionId = sessionId
-  }
 
-  if (event.type === 'checkout.session.completed') {
-    const session = event.data.object as Stripe.Checkout.Session
-
-    const items: Array<{ productId: string; size: string; qty: number }> = []
+    const token = process.env.PRINTIFY_API_TOKEN
+    const shopId = process.env.PRINTIFY_SHOP_ID
+    if (!token || !shopId) {
+      console.error('Printify fulfillment is not configured')
+      return res.status(500).json({ error: 'Fulfillment is not configured' })
+    }
     try {
-      items.push(...JSON.parse(session.metadata?.items || '[]'))
-    } catch {
-      return res.status(200).json({ received: true })
+      assertManualPrintifyApprovalMode(process.env.PRINTIFY_ORDER_APPROVAL_MODE)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : 'Printify approval mode is not confirmed')
+      return res.status(500).json({ error: 'Printify order approval must be set to Manual first' })
     }
 
-    // Re-validate every item before dispatch
-    const validatedItems = items.filter((i) => {
-      if (!i.productId || !i.size || typeof i.qty !== 'number' || !Number.isInteger(i.qty)) return false
-      if (i.qty < 1 || i.qty > 10) return false
-      const product = byId(i.productId)
-      if (!product) return false
-      if (!product.sizes.includes(i.size)) return false
-      return true
-    })
-
-    if (validatedItems.length === 0) {
-      console.error('No valid items to fulfill for session:', session.id)
-      return res.status(200).json({ received: true })
-    }
-
-    const orderPayload = {
-      order_id: session.id,
-      email: session.customer_details?.email,
-      shipping: session.shipping_details,
-      items: validatedItems.map((i) => {
-        const product = byId(i.productId)!
-        return {
-          productId: i.productId,
-          size: i.size,
-          qty: i.qty,
-          name: product.name,
-          priceCents: product.priceCents,
-          variant_id: product.printifyVariantId,
-        }
-      }),
-      subtotalCents: session.amount_total || 0,
-      currency: session.currency,
-      created: session.created,
-    }
-
-    const n8nUrl = process.env.N8N_WEBHOOK_URL
-    if (n8nUrl) {
-      try {
-        const response = await fetch(n8nUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(orderPayload),
-        })
-        if (!response.ok) {
-          console.error('Failed to dispatch fulfillment to n8n:', response.status)
-          // Return non-2xx so Stripe can retry
-          return res.status(500).json({ error: 'fulfillment dispatch failed' })
-        }
-        console.log('Fulfillment dispatched for session:', session.id)
-      } catch (err) {
-        console.error('Failed to POST to n8n:', err)
-        return res.status(500).json({ error: 'fulfillment dispatch failed' })
-      }
+    try {
+      const result = await fulfillCheckoutSession(session, {
+        lookupProduct: id => byId(id),
+        createOrder: payload => createPrintifyOrder(payload, { token, shopId }),
+        sendEmail: sendOrderConfirmationEmail,
+      })
+      console.log(`Printify order ${result.orderId} handled for Checkout Session ${session.id}`)
+    } catch (err) {
+      console.error('Checkout fulfillment failed:', err instanceof Error ? err.message : 'unknown error')
+      // Printify external_id is the Stripe Checkout Session ID, so Stripe retries
+      // safely resolve to the existing Printify order rather than creating a duplicate.
+      return res.status(500).json({ error: 'Fulfillment failed; retry is safe' })
     }
   }
 
