@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 import Stripe from 'stripe'
 import { byId } from '@/lib/products'
+import { shouldFulfillCheckout } from '@/lib/stripe-webhook-guards'
 import {
   assertManualPrintifyApprovalMode,
   createPrintifyOrder,
@@ -61,8 +62,39 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
     const session = event.data.object as Stripe.Checkout.Session
+    if (!event.livemode) {
+      return res.status(200).json({ received: true, ignored: 'test-mode event' })
+    }
     if (session.payment_status !== 'paid') {
       return res.status(200).json({ received: true, ignored: 'payment not complete' })
+    }
+
+    const paymentIntentId = typeof session.payment_intent === 'string'
+      ? session.payment_intent
+      : session.payment_intent?.id
+    if (!paymentIntentId) {
+      console.error('Paid Checkout Session has no PaymentIntent to verify')
+      return res.status(500).json({ error: 'Payment state could not be verified' })
+    }
+
+    try {
+      const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] })
+      const latestCharge = typeof paymentIntent.latest_charge === 'string'
+        ? await stripe.charges.retrieve(paymentIntent.latest_charge)
+        : paymentIntent.latest_charge
+      if (!latestCharge) throw new Error('PaymentIntent has no latest charge')
+
+      if (!shouldFulfillCheckout({
+        livemode: event.livemode,
+        checkoutPaymentStatus: session.payment_status,
+        paymentIntentStatus: paymentIntent.status,
+        amountRefunded: latestCharge.amount_refunded,
+      })) {
+        return res.status(200).json({ received: true, ignored: 'payment is not settled or was refunded' })
+      }
+    } catch (err) {
+      console.error('Could not verify Checkout Session payment state:', err instanceof Error ? err.message : 'unknown error')
+      return res.status(500).json({ error: 'Payment state could not be verified; retry is safe' })
     }
 
     const token = process.env.PRINTIFY_API_TOKEN
